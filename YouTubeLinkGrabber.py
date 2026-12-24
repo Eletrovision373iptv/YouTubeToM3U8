@@ -1,142 +1,173 @@
-#! /usr/bin/python3
-import os
+
+#!/usr/bin/env python3
+
+import sys
+import json
+import subprocess
 from datetime import datetime, timedelta
+from pathlib import Path
 
 import pytz
-import requests
 from lxml import etree
-from bs4 import BeautifulSoup
 
-tz = pytz.timezone('Europe/London')
-channels = []
+BASE_DIR = Path(__file__).resolve().parent
+INPUT_FILE = BASE_DIR / "youtubeLink.txt"
+OUTPUT_EPG = BASE_DIR / "epg.xml"
 
-
-def generate_times(curr_dt: datetime):
-    """
-Generate 3-hourly blocks of times based on a current date
-    :param curr_dt: The current time the script is executed
-    :return: A tuple that contains a list of start dates and a list of end dates
-    """
-    # Floor the last hour (e.g. 13:54:00 -> 13:00:00) and add timezone information
-    last_hour = curr_dt.replace(microsecond=0, second=0, minute=0)
-    last_hour = tz.localize(last_hour)
-    start_dates = [last_hour]
-
-    # Generate start times that are spaced out by three hours
-    for x in range(7):
-        last_hour += timedelta(hours=3)
-        start_dates.append(last_hour)
-
-    # Copy everything except the first start date to a new list, then add a final end date three hours after the last
-    # start date
-    end_dates = start_dates[1:]
-    end_dates.append(start_dates[-1] + timedelta(hours=3))
-
-    return start_dates, end_dates
+TZ = pytz.timezone("Europe/London")
 
 
-def build_xml_tv(streams: list) -> bytes:
-    """
-Build an XMLTV file based on provided stream information
-    :param streams: List of tuples containing channel/stream name, ID and category
-    :return: XML as bytes
-    """
-    data = etree.Element("tv")
-    data.set("generator-info-name", "youtube-live-epg")
-    data.set("generator-info-url", "https://github.com/dp247/YouTubeToM3U8")
+def extract_stream(url):
+    """Consulta os formatos públicos disponíveis no YouTube."""
 
-    for stream in streams:
-        channel = etree.SubElement(data, "channel")
-        channel.set("id", stream[1])
-        name = etree.SubElement(channel, "display-name")
-        name.set("lang", "en")
-        name.text = stream[0]
+    command = [
+        sys.executable,
+        "-m",
+        "yt_dlp",
+        "--dump-single-json",
+        "--no-warnings",
+        "--no-playlist",
+        "--no-check-formats",
+        url
+    ]
 
-        dt_format = '%Y%m%d%H%M%S %z'
-        start_dates, end_dates = generate_times(datetime.now())
+    result = subprocess.run(
+        command,
+        capture_output=True,
+        text=True,
+        timeout=120
+    )
 
-        for idx, val in enumerate(start_dates):
-            programme = etree.SubElement(data, 'programme')
-            programme.set("channel", stream[1])
-            programme.set("start", val.strftime(dt_format))
-            programme.set("stop", end_dates[idx].strftime(dt_format))
+    if result.returncode != 0:
+        raise RuntimeError(
+            result.stderr[-2000:] or "Falha na extração"
+        )
+
+    info = json.loads(result.stdout)
+
+    if info.get("is_live") is not True and info.get("live_status") != "is_live":
+        raise RuntimeError("O vídeo não está identificado como transmissão ao vivo.")
+
+    formats = info.get("formats", [])
+
+    # Prioriza uma playlist HLS, quando disponível.
+    hls = [
+        item for item in formats
+        if item.get("protocol") == "m3u8_native"
+        and item.get("url")
+        and item.get("vcodec") != "none"
+    ]
+
+    if hls:
+        selected = max(
+            hls,
+            key=lambda item: item.get("height") or 0
+        )
+    else:
+        # Não inventa um endereço HLS quando só há formatos DASH/UMP.
+        raise RuntimeError(
+            "YouTube não forneceu formato HLS compatível."
+        )
+
+    return selected["url"], info
+
+
+def generate_epg(channels):
+    tv = etree.Element("tv")
+    tv.set("generator-info-name", "Eletrovision YouTube Live")
+
+    now = datetime.now(TZ).replace(minute=0, second=0, microsecond=0)
+
+    for channel in channels:
+        element = etree.SubElement(tv, "channel")
+        element.set("id", channel["id"])
+
+        name = etree.SubElement(element, "display-name")
+        name.text = channel["name"]
+
+        for index in range(8):
+            start = now + timedelta(hours=index * 3)
+            end = start + timedelta(hours=3)
+
+            programme = etree.SubElement(tv, "programme")
+            programme.set("channel", channel["id"])
+            programme.set("start", start.strftime("%Y%m%d%H%M%S %z"))
+            programme.set("stop", end.strftime("%Y%m%d%H%M%S %z"))
 
             title = etree.SubElement(programme, "title")
-            title.set('lang', 'en')
-            title.text = stream[3] if stream[3] != '' else f'LIVE: {stream[0]}'
-            description = etree.SubElement(programme, "desc")
-            description.set('lang', 'en')
-            description.text = stream[4] if stream[4] != '' else 'No description provided'
-            icon = etree.SubElement(programme, "icon")
-            icon.set('src', stream[5])
+            title.text = "AO VIVO - " + channel["name"]
 
-    return etree.tostring(data, pretty_print=True, encoding='utf-8')
+            desc = etree.SubElement(programme, "desc")
+            desc.text = "Transmissão ao vivo."
 
-
-def grab(url: str):
-    """
-Grabs the live-streaming M3U8 file
-    :param url: The YouTube URL of the livestream
-    """
-    if '&' in url:
-        url = url.split('&')[0]
-
-    requests.packages.urllib3.disable_warnings()
-    stream_info = requests.get(url, timeout=15)
-    response = stream_info.text
-    soup = BeautifulSoup(stream_info.text, features="html.parser")
+    OUTPUT_EPG.write_bytes(
+        etree.tostring(tv, pretty_print=True, encoding="utf-8")
+    )
 
 
-    if '.m3u8' not in response or stream_info.status_code != 200:
-        print("https://www.youtube.com/watch?v=1oh9IEwBbFY")
-        return
-    end = response.find('.m3u8') + 5
-    tuner = 100
-    while True:
-        if 'https://' in response[end - tuner: end]:
-            link = response[end - tuner: end]
-            start = link.find('https://')
-            end = link.find('.m3u8') + 5
+def main():
+    if not INPUT_FILE.exists():
+        raise FileNotFoundError("youtubeLink.txt não encontrado")
 
-            stream_title = soup.find("meta", property="og:title")["content"]
-            stream_desc = soup.find("meta", property="og:description")["content"]
-            stream_image_url = soup.find("meta", property="og:image")["content"]
-            channels.append((channel_name, channel_id, category, stream_title, stream_desc, stream_image_url))
+    channels = []
+    playlist = ["#EXTM3U"]
 
-            break
-        else:
-            tuner += 5
-    print(f"{link[start: end]}")
+    lines = INPUT_FILE.read_text(encoding="utf-8").splitlines()
 
-
-channel_name = ''
-channel_id = ''
-category = ''
-
-# Open text file and parse stream information and URL
-with open('./youtubeLink.txt', encoding='utf-8') as f:
-    print("#EXTM3U")
-    for line in f:
+    for line in lines:
         line = line.strip()
-        if not line or line.startswith('##'):
+
+        if not line or line.startswith("#"):
             continue
-        if not line.startswith('https:'):
-            line = line.split('||')
-            channel_name = line[0].strip()
-            channel_id = line[1].strip()
-            category = line[2].strip().title()
-            print(
-                f'\n#EXTINF:-1 tvg-id="{channel_id}" tvg-name="{channel_name}" group-title="{category}", {channel_name}')
-        else:
-            grab(line)
 
-# Time to build an XMLTV file based on stream data
-channel_xml = build_xml_tv(channels)
-with open('epg.xml', 'wb') as f:
-    f.write(channel_xml)
-    f.close()
+        if not line.startswith("http"):
+            parts = [part.strip() for part in line.split("||")]
 
-# Remove temp files from project dir
-if 'temp.txt' in os.listdir():
-    os.system('rm temp.txt')
-    os.system('rm watch*')
+            if len(parts) != 3:
+                raise ValueError("Formato inválido: " + line)
+
+            current = {
+                "name": parts[0],
+                "id": parts[1],
+                "category": parts[2]
+            }
+            continue
+
+        if "current" not in locals():
+            raise ValueError("Nome do canal não informado")
+
+        print("Consultando:", current["name"], file=sys.stderr)
+
+        stream_url, info = extract_stream(line)
+
+        current["title"] = info.get("title", current["name"])
+
+        playlist.append(
+            f'#EXTINF:-1 tvg-id="{current["id"]}" '
+            f'tvg-name="{current["name"]}" '
+            f'group-title="{current["category"]}",'
+            f'{current["name"]}'
+        )
+
+        playlist.append(stream_url)
+
+        channels.append(current.copy())
+        del current
+
+        print("HLS encontrado:", current if False else "OK", file=sys.stderr)
+
+    if not channels:
+        raise RuntimeError("Nenhum canal foi atualizado.")
+
+    generate_epg(channels)
+
+    # Só publica a playlist se a extração tiver sido bem-sucedida.
+    print("\n".join(playlist))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as error:
+        print("ERRO:", error, file=sys.stderr)
+        sys.exit(1)
