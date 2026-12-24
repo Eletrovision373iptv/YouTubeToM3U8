@@ -1,9 +1,22 @@
+
 #!/bin/bash
-python3 -m pip install requests
-python3 -m pip install lxml
-python3 -m pip install pytz
-python3 -m pip install beautifulsoup4
+set -euo pipefail
 
-python3 YouTubeLinkGrabber.py > ./youtube.m3u8
+python3 -m venv .venv
 
-echo M3U update complete.
+.venv/bin/python -m pip install --upgrade pip
+.venv/bin/python -m pip install \
+  requests \
+  lxml \
+  pytz \
+  beautifulsoup4 \
+  yt-dlp
+
+.venv/bin/python YouTubeLinkGrabber.py > youtube.m3u8
+
+if ! grep -q '^#EXTM3U' youtube.m3u8; then
+    echo "ERRO: playlist M3U inválida"
+    exit 1
+fi
+
+echo "M3U update complete."
